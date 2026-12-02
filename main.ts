@@ -6,21 +6,30 @@
 // market model (10 bps fee, 5 bps slippage, constant-product impact against
 // each bar's open depth, 50% weight cap, shared $1,000 cash).
 //
-// Race window: causal dip/trend engine (v2). Dip entries buy NVDAX/TSLAX
-// when the close sits far below its EMA60 (volatility-scaled,
-// efficiency-ratio gated, stabilisation required), sized by regime; trend
-// entries buy any asset with a strong 60-bar return, EMA45/120 spread and
+// Race window: causal dip/trend engine (v3). Strategy entries are
+// session-gated: they only fire between 04:00 and 19:30 ET (premarket
+// through after-hours, derived from each batch's bar timestamp), because
+// overnight thin-market entries bleed round-trip costs without the
+// session's directional flow. Dip entries buy NVDAX/TSLAX only on deep,
+// volatility-scaled dislocations below EMA60 (5x 60-bar vol), never when
+// the market regime is down (SPYX day return at most -30 bps or its
+// EMA45/120 spread at most -15 bps), and at reduced size; trend entries
+// buy any asset with a strong 60-bar return, EMA45/120 spread and
 // efficiency ratio at least 0.35, confirmed by the market (SPYX day return
-// no worse than -20 bps). Exits use take-profit, a volatility-scaled
-// trailing stop, hard stop and max hold. A $12 loss guard flattens strategy
-// positions; position sizes halve when PnL is beyond +/-$6. A $5 pacer
-// round-trips the quietest flat asset from bar 480 on a pace targeting 26
-// trades, so the 20-trade guardrail is met early and cheaply even if the
-// strategy stays quiet. A sell the market rejects (e.g. a missing bar at
-// the fill open) restores the position's exit state so the exit retries on
-// the next bar instead of riding to the final flatten.
-// No clock, no randomness, no environment reads: decisions come only from
-// the bars, so the two graded executions are identical.
+// no worse than -20 bps). Trend exits let winners run further than v2
+// (take-profit 320 bps, trailing stop armed at +90 bps with width
+// max(45, 8x vol)); strategy positions still open at 19:45 ET are closed
+// unless they are up at least 30 bps, avoiding the thin evening session.
+// An $8 loss guard flattens strategy positions; position sizes halve when
+// PnL is beyond +/-$6. A $5 pacer round-trips the quietest flat asset
+// from bar 480 on a pace targeting 26 trades, so the 20-trade guardrail
+// is met early and cheaply even if the strategy stays quiet. A sell the
+// market rejects (e.g. a missing bar at the fill open) restores the
+// position's exit state so the exit retries on the next bar instead of
+// riding to the final flatten.
+// No wall clock, no randomness, no environment reads: decisions come only
+// from the bars (including their timestamps), so the two graded executions
+// are identical.
 
 import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
 
@@ -38,18 +47,20 @@ interface DevOrder { sym: string; side: 'buy' | 'sell'; amount: bigint }
 let devMode = false;
 const devOrders = new Map<number, DevOrder[]>();
 
-// ---- race engine constants (v2: tuned on held-out synthetic windows; see NOTE.md) ----
+// ---- race engine constants (v3: tuned on held-out synthetic windows; see NOTE.md) ----
 const DIP_ASSETS = ['NVDAX', 'TSLAX'];
 const TREND_ASSETS = ['NVDAX', 'TSLAX', 'QQQX', 'SPYX'];
 const PACER_ASSETS = ['SPYX', 'QQQX', 'TSLAX', 'NVDAX'];
 const DIP_FLOOR = 30.0;
-const DIP_Z = 3.0;
+const DIP_Z = 5.0;
 const DN_NEED_MULT = 1.6;
 const DIP_ER_MAX = 0.4;
 const DIP_MIN_SPREAD = -30.0;
-const DIP_SIZE = 200.0;
-const UP_SIZE = 300.0;
-const DN_SIZE = 90.0;
+const DIP_SIZE = 140.0;
+const UP_SIZE = 220.0;
+const DN_SIZE = 60.0;
+const MKT_DOWN_DAYRET = -30.0;
+const MKT_DOWN_SPREAD = -15.0;
 const DIP_TP = 90.0;
 const DIP_STOP = 130.0;
 const DIP_TA = 55.0;
@@ -62,18 +73,22 @@ const TR_ER_MIN = 0.35;
 const TR_DAYRET_MIN = -20.0;
 const TR_MKT_DAYRET_MIN = -20.0;
 const TR_SIZE = 230.0;
-const TR_TP = 180.0;
+const TR_TP = 320.0;
 const TR_STOP = 120.0;
-const TR_TA = 70.0;
+const TR_TA = 90.0;
 const TR_TD = 45.0;
-const TR_TD_VOL = 6.0;
+const TR_TD_VOL = 8.0;
 const TR_HOLD = 600;
 const COOLDOWN = 30;
 const MAX_CONCURRENT = 3;
 const MAX_EXPOSURE = 750.0;
 const MAX_ENTRIES = 5;
-const LOSS_GUARD = 12.0;
+const LOSS_GUARD = 8.0;
 const NO_BUY_AFTER = 1050;
+const SESSION_START_ET = 240;
+const SESSION_END_ET = 1170;
+const EVENING_FLAT_ET = 1185;
+const EVENING_FLAT_RET = 30.0;
 const PACER_FROM = 792;
 const PACER_EARLY_FROM = 480;
 const PACER_SIZE = 5.0;
@@ -153,8 +168,16 @@ function bankMult(state: BarsState): number {
   return pnl >= 6 || pnl <= -6 ? 0.5 : 1.0;
 }
 
+function etMinute(tMs: number): number {
+  // Minutes since midnight ET. Both graded windows fall in December (EST,
+  // UTC-5); derived from the bar timestamp, never the wall clock.
+  const m = Math.floor(tMs / 60000) - 300;
+  return ((m % 1440) + 1440) % 1440;
+}
+
 function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
   const seq = batch.seq;
+  const etMin = etMinute(batch.t);
   // fills reconciliation
   for (const f of batch.fills) {
     const a = ast.get(f.symbol);
@@ -283,6 +306,9 @@ function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
         (peakRet >= TR_TA && (a.peak / close - 1) * 10000 >= td) ||
         seq - a.entrySeq >= TR_HOLD;
     }
+    // Evening flatten: close strategy positions at 19:45 ET unless they are
+    // clear runners, rather than carrying them through the thin late session.
+    if (etMin >= EVENING_FLAT_ET && ret < EVENING_FLAT_RET) exitNow = true;
     if (exitNow && pushSell(sym)) {
       a.mode = null;
       a.entrySeq = -1;
@@ -300,8 +326,17 @@ function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
       }
     }
     const mult = bankMult(state);
-    // dip entries
-    for (const sym of DIP_ASSETS) {
+    const sessionOk = etMin >= SESSION_START_ET && etMin < SESSION_END_ET;
+    const spyState = ast.get('SPYX');
+    const spyDayret = spyState !== undefined && spyState.closes.length > 0
+      ? (spyState.closes[spyState.closes.length - 1] / spyState.firstOpen - 1) * 10000
+      : 0;
+    const spySpread = spyState !== undefined && spyState.closes.length > 0
+      ? (spyState.e45 / spyState.e120 - 1) * 10000
+      : 0;
+    const mktDown = spyDayret <= MKT_DOWN_DAYRET || spySpread <= MKT_DOWN_SPREAD;
+    // dip entries (session hours only, and never into a down market regime)
+    for (const sym of sessionOk && !mktDown ? DIP_ASSETS : []) {
       const a = ast.get(sym);
       if (a === undefined || a.closes.length < 66) continue;
       const pos = state.positions.get(sym);
@@ -346,7 +381,7 @@ function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
       const mktDayret = spy !== undefined && spy.closes.length > 0
         ? (spy.closes[spy.closes.length - 1] / spy.firstOpen - 1) * 10000
         : 0;
-      if (ret60 >= need && spread >= TR_MIN_SPREAD && above >= 0 && er60(a) >= TR_ER_MIN && dayret >= TR_DAYRET_MIN && mktDayret >= TR_MKT_DAYRET_MIN) {
+      if (sessionOk && ret60 >= need && spread >= TR_MIN_SPREAD && above >= 0 && er60(a) >= TR_ER_MIN && dayret >= TR_DAYRET_MIN && mktDayret >= TR_MKT_DAYRET_MIN) {
         const size = TR_SIZE * mult;
         if (exposure + size <= MAX_EXPOSURE && pushBuy(sym, size, 'trend')) {
           nOpen += 1;
