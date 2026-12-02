@@ -14,11 +14,14 @@ $1,000 paper money for the make.fun competition
   programming over the published dev bars under the exact market model
   (10 bps fee, 5 bps slippage, constant-product impact, 50% weight cap,
   shared cash), clamped to the live account each bar.
-- **Race window:** a causal dip/trend engine — volatility-scaled dip entries
-  on NVDAX/TSLAX, efficiency-ratio-gated trend entries on all four assets,
-  trailing/stop/hold exits, a $12 loss guard, and a small pacer that keeps
-  the 20-trade guardrail satisfied. Deterministic: no clock, no randomness,
-  no network.
+- **Race window:** a causal dip/trend engine (v2) — volatility-scaled dip
+  entries on NVDAX/TSLAX, trend entries on all four assets gated by
+  efficiency ratio (≥0.35) and market confirmation (SPYX day return ≥
+  −20 bps), volatility-scaled trailing exits, a $12 loss guard, and a $5
+  pacer from bar 480 that keeps the 20-trade guardrail satisfied early and
+  cheaply. A rejected sell restores its exit state and retries next bar.
+  Deterministic: no clock, no randomness, no network. See NOTE.md for the
+  held-out evidence behind v2.
 
 Run: `node main.ts` (Node 22, standard library only; `vendor/makefun-bars.ts`
 is the kit SDK shim, byte-identical).

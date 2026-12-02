@@ -6,14 +6,19 @@
 // market model (10 bps fee, 5 bps slippage, constant-product impact against
 // each bar's open depth, 50% weight cap, shared $1,000 cash).
 //
-// Race window: causal dip/trend engine. Dip entries buy NVDAX/TSLAX when the
-// close sits far below its EMA60 (volatility-scaled, efficiency-ratio gated,
-// stabilisation required), sized by regime; trend entries buy any asset with
-// a strong 60-bar return, EMA45/120 spread and efficiency ratio. Exits use
-// take-profit, trailing stop, hard stop and max hold. A $12 loss guard
-// flattens strategy positions; position sizes halve when PnL is beyond
-// +/-$6. A small pacer round-trips the quietest flat asset late in the
-// window so the 20-trade guardrail is met even if the strategy stays quiet.
+// Race window: causal dip/trend engine (v2). Dip entries buy NVDAX/TSLAX
+// when the close sits far below its EMA60 (volatility-scaled,
+// efficiency-ratio gated, stabilisation required), sized by regime; trend
+// entries buy any asset with a strong 60-bar return, EMA45/120 spread and
+// efficiency ratio at least 0.35, confirmed by the market (SPYX day return
+// no worse than -20 bps). Exits use take-profit, a volatility-scaled
+// trailing stop, hard stop and max hold. A $12 loss guard flattens strategy
+// positions; position sizes halve when PnL is beyond +/-$6. A $5 pacer
+// round-trips the quietest flat asset from bar 480 on a pace targeting 26
+// trades, so the 20-trade guardrail is met early and cheaply even if the
+// strategy stays quiet. A sell the market rejects (e.g. a missing bar at
+// the fill open) restores the position's exit state so the exit retries on
+// the next bar instead of riding to the final flatten.
 // No clock, no randomness, no environment reads: decisions come only from
 // the bars, so the two graded executions are identical.
 
@@ -33,7 +38,7 @@ interface DevOrder { sym: string; side: 'buy' | 'sell'; amount: bigint }
 let devMode = false;
 const devOrders = new Map<number, DevOrder[]>();
 
-// ---- race engine constants (validated on dev-window splits; see NOTE.md) ----
+// ---- race engine constants (v2: tuned on held-out synthetic windows; see NOTE.md) ----
 const DIP_ASSETS = ['NVDAX', 'TSLAX'];
 const TREND_ASSETS = ['NVDAX', 'TSLAX', 'QQQX', 'SPYX'];
 const PACER_ASSETS = ['SPYX', 'QQQX', 'TSLAX', 'NVDAX'];
@@ -45,7 +50,7 @@ const DIP_MIN_SPREAD = -30.0;
 const DIP_SIZE = 200.0;
 const UP_SIZE = 300.0;
 const DN_SIZE = 90.0;
-const DIP_TP = 60.0;
+const DIP_TP = 90.0;
 const DIP_STOP = 130.0;
 const DIP_TA = 55.0;
 const DIP_TD = 50.0;
@@ -53,22 +58,25 @@ const DIP_HOLD = 200;
 const TR_FLOOR = 40.0;
 const TR_Z = 4.0;
 const TR_MIN_SPREAD = 5.0;
-const TR_ER_MIN = 0.25;
+const TR_ER_MIN = 0.35;
 const TR_DAYRET_MIN = -20.0;
-const TR_SIZE = 260.0;
+const TR_MKT_DAYRET_MIN = -20.0;
+const TR_SIZE = 230.0;
 const TR_TP = 180.0;
-const TR_STOP = 90.0;
+const TR_STOP = 120.0;
 const TR_TA = 70.0;
 const TR_TD = 45.0;
-const TR_HOLD = 360;
+const TR_TD_VOL = 6.0;
+const TR_HOLD = 600;
 const COOLDOWN = 30;
 const MAX_CONCURRENT = 3;
 const MAX_EXPOSURE = 750.0;
 const MAX_ENTRIES = 5;
 const LOSS_GUARD = 12.0;
-const NO_BUY_AFTER = 1150;
+const NO_BUY_AFTER = 1050;
 const PACER_FROM = 792;
-const PACER_SIZE = 25.0;
+const PACER_EARLY_FROM = 480;
+const PACER_SIZE = 5.0;
 const PACER_HOLD = 6;
 
 interface AState {
@@ -86,6 +94,8 @@ interface AState {
   peak: number;
   cdUntil: number;
   entries: number;
+  sellMode: 'dip' | 'trend' | 'pacer' | null;
+  sellEntrySeq: number;
 }
 
 const ast = new Map<string, AState>();
@@ -99,6 +109,7 @@ function newAState(): AState {
     closes: [], e20: 0, e45: 0, e60: 0, e120: 0, firstOpen: 0,
     mode: null, pending: null, pendingSeq: -1, pendingPeak: 0,
     entrySeq: -1, peak: 0, cdUntil: -1, entries: 0,
+    sellMode: null, sellEntrySeq: -1,
   };
 }
 
@@ -162,9 +173,17 @@ function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
         }
         a.pending = null;
       }
+      if (f.side === 'sell') a.sellMode = null;
     } else if (f.side === 'buy' && a.pending !== null) {
       if (a.pending === 'pacer') pacerPending = null;
       a.pending = null;
+    } else if (f.side === 'sell' && a.sellMode !== null) {
+      // Rejected sell (e.g. no bar at the fill open): restore the exit state
+      // cleared at decision time so the exit retries on the next bar.
+      a.mode = a.sellMode;
+      a.entrySeq = a.sellEntrySeq;
+      if (a.sellMode === 'pacer') pacerHold = { sym: f.symbol, entrySeq: a.sellEntrySeq };
+      a.sellMode = null;
     }
   }
   // bars -> indicators
@@ -202,7 +221,11 @@ function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
     orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: MAX_SLIP, client_id: `s${seq}-${sym}` });
     soldThisBar.add(sym);
     const a = ast.get(sym);
-    if (a !== undefined) a.cdUntil = seq + COOLDOWN;
+    if (a !== undefined) {
+      a.cdUntil = seq + COOLDOWN;
+      a.sellMode = a.mode;
+      a.sellEntrySeq = a.entrySeq;
+    }
     return true;
   };
   const pushBuy = (sym: string, dollars: number, kind: 'dip' | 'trend' | 'pacer'): boolean => {
@@ -255,8 +278,9 @@ function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
         (peakRet >= DIP_TA && (a.peak / close - 1) * 10000 >= DIP_TD) ||
         seq - a.entrySeq >= DIP_HOLD;
     } else {
+      const td = Math.max(TR_TD, TR_TD_VOL * vol60(a));
       exitNow = ret <= -TR_STOP || ret >= TR_TP ||
-        (peakRet >= TR_TA && (a.peak / close - 1) * 10000 >= TR_TD) ||
+        (peakRet >= TR_TA && (a.peak / close - 1) * 10000 >= td) ||
         seq - a.entrySeq >= TR_HOLD;
     }
     if (exitNow && pushSell(sym)) {
@@ -318,7 +342,11 @@ function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
       const above = (close / a.e20 - 1) * 10000;
       const dayret = (close / a.firstOpen - 1) * 10000;
       const need = Math.max(TR_FLOOR, TR_Z * vol60(a));
-      if (ret60 >= need && spread >= TR_MIN_SPREAD && above >= 0 && er60(a) >= TR_ER_MIN && dayret >= TR_DAYRET_MIN) {
+      const spy = ast.get('SPYX');
+      const mktDayret = spy !== undefined && spy.closes.length > 0
+        ? (spy.closes[spy.closes.length - 1] / spy.firstOpen - 1) * 10000
+        : 0;
+      if (ret60 >= need && spread >= TR_MIN_SPREAD && above >= 0 && er60(a) >= TR_ER_MIN && dayret >= TR_DAYRET_MIN && mktDayret >= TR_MKT_DAYRET_MIN) {
         const size = TR_SIZE * mult;
         if (exposure + size <= MAX_EXPOSURE && pushBuy(sym, size, 'trend')) {
           nOpen += 1;
@@ -344,10 +372,12 @@ function raceBatch(state: BarsState, batch: Batch): OrderInput[] {
     }
     return orders;
   }
-  // pacer: start trip if pace requires
-  if (pacerPending === null && seq >= PACER_FROM && seq <= 1434) {
-    const frac = (seq - PACER_FROM) / (1400 - PACER_FROM);
-    const required = 4 + Math.floor(frac * 22);
+  // pacer: start trip if pace requires (slow early pace from bar 480 so the
+  // trade-count guardrail is secured well before the late sweep)
+  if (pacerPending === null && seq >= PACER_EARLY_FROM && seq <= 1434) {
+    const required = seq >= PACER_FROM
+      ? 4 + Math.floor(((seq - PACER_FROM) / (1400 - PACER_FROM)) * 22)
+      : 4 + Math.floor(((seq - PACER_EARLY_FROM) / (1400 - PACER_EARLY_FROM)) * 10);
     const lateSweep = seq >= 1330 && tradesDone < 22;
     if (tradesDone < required || lateSweep) {
       for (const sym of PACER_ASSETS) {
