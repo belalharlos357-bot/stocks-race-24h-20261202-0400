@@ -62,10 +62,22 @@ Dev-window transforms (race mode forced, v2 → v3): original
 transforms improve most: v3 loses less on falling tapes, which is
 where v2 bled.
 
+Stress checks (100 held-out windows): at 1.5× fees v3 −$0.25 vs
+v2 −$1.78; with pool depth halved (impact ×2) v3 +$0.16 vs v2
+−$0.88. By market regime (all 221 held-out windows, SPYX day
+return): down (<−100 bps) −$4.01 → −$1.88; flat/down −$2.97 →
+−$1.02; up −$0.14 → +$1.75; strong-up (>+100 bps) +$3.97 →
++$4.88 — v3 improves in every regime. Sleeve attribution
+(held-out mean): dip −$1.31 → −$0.16, trend +$1.02 → +$1.58,
+pacer −$0.11 → −$0.15. Pooled over all 431 windows: v3 mean
++$1.53 vs v2 −$0.58 (paired difference +$2.11, t = 8.2, beats
+v2 on 71%); worst drawdown 1.49% vs 1.62%.
+
 Dev grade (kit grade-local, re-run by the top level on the v3
 tree): dev net PnL **+$79.618164**, 261 trades, max drawdown
-0.2856%, 0 rejected — identical to v1/v2, as the dev schedule is
-unchanged. Race mode forced on the dev window: +$12.09.
+0.2856%, 0 rejected, guardrails met, L1 regrade reproduced byte
+for byte — identical to v1/v2, as the dev schedule is unchanged.
+Race mode forced on the dev window: +$12.09.
 
 ## Risks
 
